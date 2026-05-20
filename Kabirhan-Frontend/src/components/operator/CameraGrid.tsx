@@ -4,7 +4,7 @@ import { useCameraStore } from '../../store/cameraStore';
 import { useRaceStore } from '../../store/raceStore';
 import { GO2RTC_URL } from '../../config/go2rtc';
 import { TRACK_LENGTH } from '../../types';
-import { getLatestFrame, type DetectionFrame } from '../../services/detectionBuffer';
+import { getLatestFrame, selectFrame, type DetectionFrame } from '../../services/detectionBuffer';
 import { flog, throttledLog } from '../../utils/frameLogger';
 
 /**
@@ -138,7 +138,6 @@ const VideoStream = ({ cameraId, videoRef: externalRef }: { cameraId: string; vi
 const COLOR_MAP: Record<string, string> = {
     blue: '#3b82f6',
     green: '#22c55e',
-    purple: '#a855f7',
     red: '#ef4444',
     yellow: '#eab308',
     unknown: '#6b7280',
@@ -154,11 +153,34 @@ const COLOR_MAP: Record<string, string> = {
  *   4. Draw or clear if stale
  */
 const SYNC_OFFSET = 0; // seconds — reserved for future temporal alignment
-const STALE_THRESHOLD_MS = 1000; // ms — clear overlay if no fresh detection data
+const STALE_THRESHOLD_MS = 5000; // ms — clear overlay if no fresh detection data
 
 const DetectionOverlay = ({ cameraId, videoRef }: { cameraId: string; videoRef?: React.RefObject<HTMLVideoElement | null> }) => {
     const canvasRef = useRef<HTMLCanvasElement>(null);
     const rafRef = useRef<number>(0);
+    // Calibration: ts_capture is unix-epoch seconds, video.currentTime is
+    // media-time relative to MSE stream start. Once both are available,
+    // wallClockOffset = ts_capture - currentTime locks the mapping; later
+    // we query selectFrame(camId, currentTime + offset).
+    const wallClockOffsetRef = useRef<number | null>(null);
+
+    // ResizeObserver — sync canvas pixel dims with display dims only on actual
+    // resize, not every rAF tick. 25 cams × 60 fps = 1500/sec layout reads if
+    // done per-tick.
+    useEffect(() => {
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        const ro = new ResizeObserver((entries) => {
+            for (const e of entries) {
+                const w = Math.round(e.contentRect.width);
+                const h = Math.round(e.contentRect.height);
+                if (canvas.width !== w) canvas.width = w;
+                if (canvas.height !== h) canvas.height = h;
+            }
+        });
+        ro.observe(canvas);
+        return () => ro.disconnect();
+    }, []);
 
     useEffect(() => {
         let running = true;
@@ -170,16 +192,35 @@ const DetectionOverlay = ({ cameraId, videoRef }: { cameraId: string; videoRef?:
             if (canvas) {
                 const ctx = canvas.getContext('2d');
                 if (ctx) {
-                    const rect = canvas.getBoundingClientRect();
-                    canvas.width = rect.width;
-                    canvas.height = rect.height;
                     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-                    // Use latest frame with staleness check.
-                    // Note: full temporal alignment (video.currentTime vs ts_capture) requires
-                    // a calibration offset and is deferred — the ts_capture is unix epoch while
-                    // currentTime is media time, so we can't directly compare them.
-                    let frame: DetectionFrame | null = getLatestFrame(cameraId);
+                    // Time-aware frame selection. ts_capture (unix epoch)
+                    // and video.currentTime (media-time) live in different
+                    // clocks — calibrate once, then use selectFrame.
+                    let frame: DetectionFrame | null = null;
+                    const videoTime = videoRef?.current?.currentTime ?? 0;
+                    if (wallClockOffsetRef.current === null) {
+                        // Try to lock the offset.
+                        const latest = getLatestFrame(cameraId);
+                        if (latest && latest.ts_capture > 0 && videoTime > 0) {
+                            wallClockOffsetRef.current = latest.ts_capture - videoTime;
+                        }
+                        frame = latest;
+                    } else {
+                        const targetT = videoTime + wallClockOffsetRef.current;
+                        const sel = selectFrame(cameraId, targetT, SYNC_OFFSET);
+                        if (sel.status === 'DRAW') {
+                            frame = sel.frame;
+                        } else {
+                            frame = getLatestFrame(cameraId);
+                        }
+                    }
+                    // Debug: log every 3s if frame exists
+                    if ((window as any).__DEBUG_BBOX) {
+                        throttledLog(`DBG:${cameraId}`, 3000, () => {
+                            console.log(`[BBOX] ${cameraId}: frame=${frame ? 'YES' : 'NULL'} dets=${frame?.detections?.length ?? 0} canvas=${canvas.width}x${canvas.height}`);
+                        });
+                    }
                     if (frame) {
                         const age = (Date.now() / 1000 - frame.ts_client_recv) * 1000;
                         if (age > STALE_THRESHOLD_MS) {
@@ -193,31 +234,36 @@ const DetectionOverlay = ({ cameraId, videoRef }: { cameraId: string; videoRef?:
                     }
 
                     if (frame && frame.detections.length > 0) {
-                        // Bbox coords are in mux space (e.g. 1520x1520 square).
-                        // Video is 16:9 letterboxed inside the square mux with maintain-aspect-ratio.
-                        // We need to undo the letterbox padding before scaling to canvas.
-                        const muxW = frame.frame_w;
-                        const muxH = frame.frame_h;
-                        const videoAspect = canvas.width / canvas.height; // display aspect (16:9)
-                        const muxAspect = muxW / muxH;
-                        let padX = 0, padY = 0, activeW = muxW, activeH = muxH;
-                        if (muxAspect > videoAspect) {
-                            // pillarbox — black bars on sides
-                            activeW = muxH * videoAspect;
-                            padX = (muxW - activeW) / 2;
-                        } else {
-                            // letterbox — black bars top/bottom
-                            activeH = muxW / videoAspect;
-                            padY = (muxH - activeH) / 2;
+                        // Bbox coords are in mux space.
+                        const muxW = frame.frame_w || 2688;
+                        const muxH = frame.frame_h || 1520;
+
+                        // Account for video object-contain letterbox: <video>
+                        // is rendered into canvas-sized box but real frame is
+                        // scaled to fit, leaving black bars on two sides. Map
+                        // bbox to that inner rectangle, not the whole canvas.
+                        const v = videoRef?.current;
+                        const vidW = v?.videoWidth ?? 0;
+                        const vidH = v?.videoHeight ?? 0;
+                        let displayW = canvas.width;
+                        let displayH = canvas.height;
+                        let offsetX = 0;
+                        let offsetY = 0;
+                        if (vidW > 0 && vidH > 0) {
+                            const fit = Math.min(canvas.width / vidW, canvas.height / vidH);
+                            displayW = vidW * fit;
+                            displayH = vidH * fit;
+                            offsetX = (canvas.width - displayW) / 2;
+                            offsetY = (canvas.height - displayH) / 2;
                         }
-                        const scaleX = canvas.width / activeW;
-                        const scaleY = canvas.height / activeH;
+                        const scaleX = displayW / muxW;
+                        const scaleY = displayH / muxH;
 
                         for (const det of frame.detections) {
                             if (!det.bbox) continue;
                             const [x1, y1, x2, y2] = det.bbox;
-                            const sx = (x1 - padX) * scaleX;
-                            const sy = (y1 - padY) * scaleY;
+                            const sx = offsetX + x1 * scaleX;
+                            const sy = offsetY + y1 * scaleY;
                             const sw = (x2 - x1) * scaleX;
                             const sh = (y2 - y1) * scaleY;
 
@@ -274,7 +320,7 @@ const DetectionOverlay = ({ cameraId, videoRef }: { cameraId: string; videoRef?:
     return (
         <canvas
             ref={canvasRef}
-            className="absolute inset-0 z-10 pointer-events-none"
+            className="absolute inset-0 w-full h-full z-10 pointer-events-none"
         />
     );
 };
@@ -283,7 +329,7 @@ const DetectionOverlay = ({ cameraId, videoRef }: { cameraId: string; videoRef?:
 const CameraCell = ({ cameraId, go2rtcId }: { cameraId: string; go2rtcId: string }) => {
     const videoRef = useRef<HTMLVideoElement>(null);
     return (
-        <div className="relative aspect-video bg-black">
+        <div className="relative aspect-video bg-black w-full h-full">
             <VideoStream cameraId={go2rtcId} videoRef={videoRef} />
             <DetectionOverlay cameraId={cameraId} videoRef={videoRef} />
         </div>
@@ -347,6 +393,11 @@ export const CameraGrid = () => {
                                         : 'border border-[var(--border)]'}
                             `}
                         >
+                            {/* Camera name overlay — top-left */}
+                            <div className="absolute top-2 left-2 z-10 bg-black/60 text-white text-xs font-mono px-2 py-0.5 rounded">
+                                {camera.name}
+                            </div>
+
                             {/* ACTIVE badge — top-right overlay */}
                             {isActive && (
                                 <div className="absolute top-2 right-2 z-10 flex items-center gap-1.5 bg-green-500 text-white text-xs font-bold px-2.5 py-1 rounded-full shadow-lg animate-pulse">
@@ -387,7 +438,6 @@ export const CameraGrid = () => {
                                             const colorMap: Record<string, string> = {
                                                 blue: 'bg-blue-500',
                                                 green: 'bg-green-500',
-                                                purple: 'bg-purple-500',
                                                 red: 'bg-red-500',
                                                 yellow: 'bg-yellow-400',
                                             };
